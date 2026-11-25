@@ -2645,6 +2645,7 @@ assets/gcc-9.1.0/gcc/testsuite/gcc.c-torture/execute/pr34070-2.c
 assets/gcc-9.1.0/gcc/testsuite/gcc.c-torture/execute/pr34099-2.c
 assets/gcc-9.1.0/gcc/testsuite/gcc.c-torture/execute/pr34099.c
 assets/gcc-9.1.0/gcc/testsuite/gcc.c-torture/execute/pr34130.c
+assets/gcc-9.1.0/gcc/testsuite/gcc.c-torture/execute/pr34154.c
 assets/gcc-9.1.0/gcc/testsuite/gcc.c-torture/execute/pr34176.c
 assets/gcc-9.1.0/gcc/testsuite/gcc.c-torture/execute/pr34415.c
 assets/gcc-9.1.0/gcc/testsuite/gcc.c-torture/execute/pr34456.c
@@ -4114,6 +4115,7 @@ assets/github.com/gcc-mirror/gcc/gcc/testsuite/gcc.c-torture/execute/pr34070-2.c
 assets/github.com/gcc-mirror/gcc/gcc/testsuite/gcc.c-torture/execute/pr34099-2.c
 assets/github.com/gcc-mirror/gcc/gcc/testsuite/gcc.c-torture/execute/pr34099.c
 assets/github.com/gcc-mirror/gcc/gcc/testsuite/gcc.c-torture/execute/pr34130.c
+assets/github.com/gcc-mirror/gcc/gcc/testsuite/gcc.c-torture/execute/pr34154.c
 assets/github.com/gcc-mirror/gcc/gcc/testsuite/gcc.c-torture/execute/pr34176.c
 assets/github.com/gcc-mirror/gcc/gcc/testsuite/gcc.c-torture/execute/pr34415.c
 assets/github.com/gcc-mirror/gcc/gcc/testsuite/gcc.c-torture/execute/pr34456.c

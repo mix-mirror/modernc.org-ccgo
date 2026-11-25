@@ -208,10 +208,15 @@ func (c *ctx) labeledStatement(w writer, n *cc.LabeledStatement) {
 		}
 		c.unbracedStatement(w, n.Statement)
 	case cc.LabeledStatementRange: // "case" ConstantExpression "..." ConstantExpression ':' Statement
-		if n.CaseOrdinal() != 0 {
-			w.w("fallthrough;")
+		// A switch with a case range is always flat, see selectionStatement.
+		label, ok := c.switchCtx[n]
+		if !ok {
+			c.err(errorf("%v: internal error: case range outside of a flat switch", n.Position()))
+			return
 		}
-		c.err(errorf("TODO %v", n.Case))
+
+		w.w("%s:;", label)
+		c.unbracedStatement(w, n.Statement)
 	case cc.LabeledStatementDefault: // "default" ':' Statement
 		switch {
 		case len(c.switchCtx) != 0:
@@ -493,10 +498,17 @@ func (c *ctx) selectionStatement(w writer, n *cc.SelectionStatement) {
 			w.w("};")
 		}
 	case cc.SelectionStatementSwitch: // "switch" '(' ExpressionList ')' Statement
+		hasRange := false
 		for _, v := range n.LabeledStatements() {
-			if v.Case == cc.LabeledStatementLabel {
+			switch v.Case {
+			case cc.LabeledStatementLabel:
 				c.selectionStatementFlat(w, n)
 				return
+			case cc.LabeledStatementRange:
+				// A Go case cannot express a GNU case range, the flat
+				// form compares explicitly. Going flat waits for the
+				// loop to mark the iteration statements below.
+				hasRange = true
 			}
 
 			if v.Statement == nil {
@@ -509,6 +521,10 @@ func (c *ctx) selectionStatement(w writer, n *cc.SelectionStatement) {
 				c.selectionStatementFlat(w, n)
 				return
 			}
+		}
+		if hasRange {
+			c.selectionStatementFlat(w, n)
+			return
 		}
 
 		ok := false
@@ -1221,8 +1237,30 @@ func (c *ctx) selectionStatementFlat(w writer, n *cc.SelectionStatement) {
 		//	labelN:
 		//		statements in default
 		//	brk:
+		//
+		// A GNU case range needs the value twice, so with one the switch
+		// compares a copy of it:
+		//
+		//	switch v := expr; {
+		//	case v == 1:
+		//		goto label1
+		//	case v >= 2 && v <= 5:
+		//		goto label2
+		//	...
 		t := cc.IntegerPromotion(n.ExpressionList.Type())
-		w.w("switch %s {", c.nonTopExpr(w, n.ExpressionList, t, exprDefault))
+		var v0 string
+		for _, v := range n.LabeledStatements() {
+			if v.Case == cc.LabeledStatementRange {
+				v0 = c.f.newAutovarName()
+				break
+			}
+		}
+		switch {
+		case v0 != "":
+			w.w("switch %s := %s; {", v0, c.nonTopExpr(w, n.ExpressionList, t, exprDefault))
+		default:
+			w.w("switch %s {", c.nonTopExpr(w, n.ExpressionList, t, exprDefault))
+		}
 		labels := map[*cc.LabeledStatement]string{}
 		for _, v := range n.LabeledStatements() {
 			switch v.Case {
@@ -1231,9 +1269,16 @@ func (c *ctx) selectionStatementFlat(w writer, n *cc.SelectionStatement) {
 			case cc.LabeledStatementCaseLabel: // "case" ConstantExpression ':' Statement
 				label := c.label()
 				labels[v] = label
-				w.w("case %s: goto %s;", c.topExpr(nil, v.ConstantExpression, t, exprDefault), label)
+				switch {
+				case v0 != "":
+					w.w("case %s == %s: goto %s;", v0, c.topExpr(nil, v.ConstantExpression, t, exprDefault), label)
+				default:
+					w.w("case %s: goto %s;", c.topExpr(nil, v.ConstantExpression, t, exprDefault), label)
+				}
 			case cc.LabeledStatementRange: // "case" ConstantExpression "..." ConstantExpression ':' Statement
-				c.err(errorf("TODO %v", n.Case))
+				label := c.label()
+				labels[v] = label
+				w.w("case %[1]s >= %[2]s && %[1]s <= %[3]s: goto %[4]s;", v0, c.topExpr(nil, v.ConstantExpression, t, exprDefault), c.topExpr(nil, v.ConstantExpression2, t, exprDefault), label)
 			case cc.LabeledStatementDefault: // "default" ':' Statement
 				label := c.label()
 				labels[v] = label
