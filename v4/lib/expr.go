@@ -2619,8 +2619,60 @@ func (c *ctx) mulOverflow(w writer, n *cc.PostfixExpression, t cc.Type, mode mod
 	if !c.sameSignednessIntegers(args[0].Type(), args[1].Type(), to) {
 		c.err(errorf("TODO %s * %s -> %s", args[0].Type(), args[1].Type(), to))
 	}
-	b.w("%s__builtin_mul_overflow%s(%stls, %s, %s, %s)", tag(external), c.helper(n, to), tag(ccgo), c.expr(w, args[0], to, exprDefault), c.expr(w, args[1], to, exprDefault), c.expr(w, args[2], nil, exprDefault))
-	return &b, c.ast.Int, exprDefault
+	return c.overflow(w, n, args, to, "mul", '*')
+}
+
+// overflow writes __builtin_{add,sub,mul}_overflow(a, b, p) inline. The
+// operands are converted to the type of *p first, as the libc functions it
+// used to call did, so the check is exact when they fit in that type. op is
+// '+', '-' or '*'. A 128-bit *p still calls libc.
+func (c *ctx) overflow(w writer, n *cc.PostfixExpression, args []cc.ExpressionNode, to cc.Type, name string, op byte) (r *buf, rt cc.Type, rmode mode) {
+	var b buf
+	sz := to.Size()
+	if c.f == nil || sz != 1 && sz != 2 && sz != 4 && sz != 8 {
+		b.w("%s__builtin_%s_overflow%s(%stls, %s, %s, %s)", tag(external), name, c.helper(n, to), tag(ccgo), c.expr(w, args[0], to, exprDefault), c.expr(w, args[1], to, exprDefault), c.expr(w, args[2], nil, exprDefault))
+		return &b, c.ast.Int, exprDefault
+	}
+
+	typ := c.typ(n, to)
+	signed := cc.IsSignedInteger(to)
+	x := c.f.newAutovarType(n, to)
+	w.w("%s = %s;", x, c.expr(w, args[0], to, exprDefault))
+	y := c.f.newAutovarType(n, to)
+	w.w("%s = %s;", y, c.expr(w, args[1], to, exprDefault))
+	p := c.expr(w, args[2], nil, exprDefault)
+	if sz < 8 {
+		// The exact result fits in 64 bits.
+		wide := tag(preserve) + "int64"
+		if !signed && op == '*' {
+			wide = tag(preserve) + "uint64"
+		}
+		v := c.f.newAutovarTyp(n, wide)
+		w.w("%[1]s = %[2]s(%[3]s) %[4]c %[2]s(%[5]s);", v, wide, x, op, y)
+		w.w("*(*%[1]s)(%[2]s) = %[1]s(%[3]s);", typ, unsafeFromUintptr(p), v)
+		b.w("(%[1]s(%[2]s(%[3]s)) != %[3]s)", wide, typ, v)
+		return &b, c.ast.Int, exprBool
+	}
+
+	v := c.f.newAutovarType(n, to)
+	w.w("%s = %s %c %s;", v, x, op, y)
+	w.w("*(*%s)(%s) = %s;", typ, unsafeFromUintptr(p), v)
+	switch {
+	case op == '+' && signed:
+		b.w("((%[1]s^%[2]s)&(%[3]s^%[2]s) < 0)", x, v, y)
+	case op == '+':
+		b.w("(%s < %s)", v, x)
+	case op == '-' && signed:
+		b.w("((%[1]s^%[2]s)&(%[1]s^%[3]s) < 0)", x, y, v)
+	case op == '-':
+		b.w("(%s < %s)", x, y)
+	case op == '*' && signed:
+		// Go defines MinInt64/-1 as MinInt64, hence the second test.
+		b.w("(%[1]s != 0 && (%[2]s/%[1]s != %[3]s || %[1]s == -1 && %[3]s == -0x8000000000000000))", x, v, y)
+	default:
+		b.w("(%[1]s != 0 && %[2]s/%[1]s != %[3]s)", x, v, y)
+	}
+	return &b, c.ast.Int, exprBool
 }
 
 func (c *ctx) sameSignednessIntegers(n ...cc.Type) bool {
@@ -2754,8 +2806,7 @@ func (c *ctx) addOverflow(w writer, n *cc.PostfixExpression, t cc.Type, mode mod
 	if !c.sameSignednessIntegers(args[0].Type(), args[1].Type(), to) {
 		c.err(errorf("TODO %s + %s -> %s", args[0].Type(), args[1].Type(), to))
 	}
-	b.w("%s__builtin_add_overflow%s(%stls, %s, %s, %s)", tag(external), c.helper(n, to), tag(ccgo), c.expr(w, args[0], to, exprDefault), c.expr(w, args[1], to, exprDefault), c.expr(w, args[2], nil, exprDefault))
-	return &b, c.ast.Int, exprDefault
+	return c.overflow(w, n, args, to, "add", '+')
 }
 
 func (c *ctx) popcount(w writer, n *cc.PostfixExpression, t cc.Type, mode mode, width cc.Type) (r *buf, rt cc.Type, rmode mode) {
@@ -2824,8 +2875,7 @@ func (c *ctx) subOverflow(w writer, n *cc.PostfixExpression, t cc.Type, mode mod
 	if !c.sameSignednessIntegers(args[0].Type(), args[1].Type(), to) {
 		c.err(errorf("TODO %s - %s -> %s", args[0].Type(), args[1].Type(), to))
 	}
-	b.w("%s__builtin_sub_overflow%s(%stls, %s, %s, %s)", tag(external), c.helper(n, to), tag(ccgo), c.expr(w, args[0], to, exprDefault), c.expr(w, args[1], to, exprDefault), c.expr(w, args[2], nil, exprDefault))
-	return &b, c.ast.Int, exprDefault
+	return c.overflow(w, n, args, to, "sub", '-')
 }
 
 func (c *ctx) atomicLoadN(w writer, n *cc.PostfixExpression, t cc.Type, mode mode) (r *buf, rt cc.Type, rmode mode) {
