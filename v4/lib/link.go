@@ -1211,8 +1211,18 @@ var _ %s.Pointer
 			return errorf("%s", err)
 		}
 
-		if e := exec.Command("gofmt", "-s", "-w", "-r", "(x) -> x", ofn).Run(); e != nil {
+		switch e := exec.Command("gofmt", "-s", "-w", "-r", "(x) -> x", ofn).Run(); {
+		case e != nil:
 			l.err(errorf("%s: gofmt: %v", ofn, e))
+		default:
+			// gofmt leaves an empty line where it removes the empty
+			// statement of a label that postProcess removed.
+			if b, err = os.ReadFile(ofn); err == nil {
+				err = os.WriteFile(ofn, removeEmptyFuncLines(b), 0666)
+			}
+			if err != nil {
+				return errorf("%s", err)
+			}
 		}
 
 		if *oTraceG {
@@ -1226,7 +1236,13 @@ var _ %s.Pointer
 // Input must be formatted.
 func (l *linker) postProcess(fn string, b []byte) (r []byte) {
 	defer func() {
-		switch out, err := sauce.DeadVariableElimination(fn, r); {
+		out, err := sauce.UnreachableCodeElimination(fn, r)
+		if err != nil {
+			l.err(fmt.Errorf("%v: %v", fn, err))
+			return
+		}
+
+		switch out, err := sauce.DeadVariableElimination(fn, out); {
 		case err != nil:
 			l.err(fmt.Errorf("%v: %v", fn, err))
 		default:
@@ -1303,6 +1319,28 @@ func (l *linker) postProcess(fn string, b []byte) (r []byte) {
 		l.minimizeMain(src, pkg)
 	}
 	return src.Source(true)
+}
+
+// removeEmptyFuncLines removes the empty lines inside the functions of b, which
+// the code eliminations leave where they removed something. Like postProcess,
+// it relies on b being formatted by gofmt.
+func removeEmptyFuncLines(b []byte) []byte {
+	lines := strings.Split(string(b), "\n")
+	var inFunc bool
+	w := 0
+	for _, line := range lines {
+		switch {
+		case strings.HasPrefix(line, "func "):
+			inFunc = true
+		case strings.HasPrefix(line, "}"):
+			inFunc = false
+		case inFunc && strings.TrimSpace(line) == "":
+			continue
+		}
+		lines[w] = line
+		w++
+	}
+	return []byte(strings.Join(lines[:w], "\n"))
 }
 
 func (l *linker) walk(v any, fn func(any)) {
