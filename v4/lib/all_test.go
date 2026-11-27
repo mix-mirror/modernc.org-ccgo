@@ -1027,6 +1027,22 @@ func TestCSmith(t *testing.T) {
 		"--no-bitfields --max-nested-struct-level 10 --no-const-pointers --no-consts --no-packed-struct --no-volatile-pointers --no-volatiles --paranoid -s 4263172072",
 		"--no-bitfields --max-nested-struct-level 10 --no-const-pointers --no-consts --no-packed-struct --no-volatile-pointers --no-volatiles --paranoid -s 572192313",
 	}
+	cspDir := filepath.FromSlash("/usr/include/csmith")
+	if s := os.Getenv("CSMITH_PATH"); s != "" {
+		cspDir = s
+	}
+	csp := "-I" + cspDir
+
+	// A host C compiler that fails on every program, for example because
+	// cspDir is not the directory of csmith.h, leaves nothing to compare.
+	// Fail instead of passing without testing anything.
+	const ccFailLimit = 10
+	var ccOK, ccFails int
+	var ccLastOut []byte
+	var ccLastErr error
+	ccBroken := func() {
+		t.Fatalf("the C compiler failed on the first %d CSmith programs and compiled none; is %s the directory of csmith.h? Set CSMITH_PATH.\nThe last one:\n%s\ncc: %v", ccFails, cspDir, ccLastOut, ccLastErr)
+	}
 	var ch <-chan time.Time
 	t0 := time.Now()
 	var files, ok int
@@ -1085,16 +1101,18 @@ out:
 		lines = lines[:mathutil.Min(len(lines), 8)]
 		csOut = []byte(strings.Join(lines, "\n"))
 
-		csp := fmt.Sprintf("-I%s", filepath.FromSlash("/usr/include/csmith"))
-		if s := os.Getenv("CSMITH_PATH"); s != "" {
-			csp = fmt.Sprintf("-I%s", s)
-		}
-
 		ccOut, err := exec.Command(hostCC, "-o", binaryName, "main.c", csp, "-lm", "-lpthread").CombinedOutput()
 		if err != nil {
 			t.Logf("%s\n%s\ncc: %v", extra, ccOut, err)
+			ccFails++
+			ccLastOut, ccLastErr = ccOut, err
+			if ccOK == 0 && ccFails == ccFailLimit {
+				ccBroken()
+			}
 			continue
 		}
+
+		ccOK++
 
 		ctime0 := time.Now()
 		binOutA, err := func() ([]byte, error) {
@@ -1188,6 +1206,9 @@ out:
 		if err := os.Remove(mainName); err != nil {
 			t.Fatal(err)
 		}
+	}
+	if ccOK == 0 && ccFails != 0 {
+		ccBroken()
 	}
 	d := time.Since(t0)
 	t.Logf("files %v, bytes %v, ok %v in %v", h(files), h(size), h(ok), d)
