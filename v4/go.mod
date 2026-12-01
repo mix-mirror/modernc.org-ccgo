@@ -8,13 +8,13 @@ require (
 	github.com/pmezard/go-difflib v1.0.0
 	golang.org/x/mod v0.42.0
 	golang.org/x/tools v0.52.0
-	modernc.org/cc/v4 v4.34.0
+	modernc.org/cc/v4 v4.36.0
 	modernc.org/ccgo/v3 v3.17.0
 	modernc.org/ccorpus2 v1.6.0
 	modernc.org/fileutil v1.4.0
 	modernc.org/gc/v2 v2.6.5
 	modernc.org/gc/v3 v3.2.0
-	modernc.org/libc v1.80.0
+	modernc.org/libc v1.82.14
 	modernc.org/mathutil v1.7.1
 	modernc.org/opt v0.2.0
 	modernc.org/strutil v1.2.1
@@ -32,7 +32,7 @@ require (
 	golang.org/x/sys v0.49.0 // indirect
 	lukechampine.com/uint128 v1.3.0 // indirect
 	modernc.org/cc/v3 v3.41.0 // indirect
-	modernc.org/memory v1.12.1 // indirect
+	modernc.org/memory v1.13.0 // indirect
 	modernc.org/sortutil v1.2.1 // indirect
 	modernc.org/token v1.1.0 // indirect
 )
