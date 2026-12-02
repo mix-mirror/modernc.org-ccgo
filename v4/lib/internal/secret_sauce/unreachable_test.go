@@ -5,13 +5,18 @@
 package sauce
 
 import (
+	"go/ast"
 	"go/format"
+	"go/parser"
+	"go/token"
+	"go/types"
 	"strings"
 	"testing"
 )
 
 // TestUnreachableCodeElimination checks that what go vet reports as
-// unreachable code is removed, and nothing else.
+// unreachable code is removed, and nothing else, and that the result still
+// type checks.
 func TestUnreachableCodeElimination(t *testing.T) {
 	for _, test := range []struct{ name, in, want string }{
 		{"goto after return, label still used", `
@@ -297,6 +302,152 @@ _1:
 	x++
 	return x
 }`},
+		{"the last use of a local is removed", `
+func f() int {
+	x := 1
+	return 0
+	return x
+}`, `
+func f() int {
+	x := 1
+	_ = x
+	return 0
+}`},
+		{"a local that keeps a use", `
+func f() int {
+	x := 1
+	println(x)
+	return 0
+	return x
+}`, `
+func f() int {
+	x := 1
+	println(x)
+	return 0
+}`},
+		{"an assignment is not a use", `
+func f() int {
+	var x, y int
+	x = 1
+	y++
+	return 0
+	return x + y
+}`, `
+func f() int {
+	var x, y int
+	x = 1
+	y++
+	_ = x
+	return 0
+}`},
+		{"a field selector is a use", `
+func f() int {
+	var s struct{ f int }
+	return 0
+	return s.f
+}`, `
+func f() int {
+	var s struct{ f int }
+	_ = s
+	return 0
+}`},
+		{"a parameter needs no use", `
+func f(p int) int {
+	return 0
+	return p
+}`, `
+func f(p int) int {
+	return 0
+}`},
+		{"the code after the anchor is removed later", `
+func f() int {
+	x := 1
+	return 0
+	goto L
+L:
+	return 1
+	println(x)
+	return 2
+}`, `
+func f() int {
+	x := 1
+	_ = x
+	return 0
+}`},
+		{"in a function literal", `
+func f() func() int {
+	x := 1
+	return func() int {
+		return 0
+		return x
+	}
+}`, `
+func f() func() int {
+	x := 1
+	return func() int {
+		_ = x
+		return 0
+	}
+}`},
+		{"a local declared in removed code", `
+func f() int {
+	return 0
+	if true {
+		x := 1
+		return x
+	}
+	return 1
+}`, `
+func f() int {
+	return 0
+}`},
+		{"statx on loongarch64, as ccgo writes it", `
+type TLS struct{}
+
+func (*TLS) Alloc(int) uintptr { return 0 }
+func (*TLS) Free(int)          {}
+
+func syscall5() int32           { return 0 }
+func fstatat(uintptr) int32     { return 0 }
+func load(uintptr) int64        { return 0 }
+func store(uintptr, int64)      {}
+
+func Xstatx(tls *TLS, stx uintptr) int32 {
+	bp := tls.Alloc(128)
+	defer tls.Free(128)
+	var ret int32
+	_ = ret
+	ret = syscall5()
+	return ret
+	if ret != -38 {
+		return ret
+	}
+	ret = fstatat(bp)
+	if ret != 0 {
+		return ret
+	}
+	store(stx, load(bp))
+	return 0
+}`, `
+type TLS struct{}
+
+func (*TLS) Alloc(int) uintptr { return 0 }
+func (*TLS) Free(int)          {}
+
+func syscall5() int32           { return 0 }
+func fstatat(uintptr) int32     { return 0 }
+func load(uintptr) int64        { return 0 }
+func store(uintptr, int64)      {}
+
+func Xstatx(tls *TLS, stx uintptr) int32 {
+	bp := tls.Alloc(128)
+	defer tls.Free(128)
+	var ret int32
+	_ = ret
+	ret = syscall5()
+	_ = bp
+	return ret
+}`},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			in := "package p\n" + test.in + "\n"
@@ -318,8 +469,29 @@ _1:
 			if g, w := noEmptyLines(got), noEmptyLines(want); g != w {
 				t.Errorf("got\n%s\nwant\n%s", g, w)
 			}
+
+			if err := typeCheck([]byte(in)); err != nil {
+				t.Fatalf("input: %v", err)
+			}
+
+			if err := typeCheck(got); err != nil {
+				t.Errorf("%v\n%s", err, got)
+			}
 		})
 	}
+}
+
+// typeCheck reports the first error go/types finds in b, for example a local
+// variable or a label that is declared and not used.
+func typeCheck(b []byte) error {
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, "test.go", b, 0)
+	if err != nil {
+		return err
+	}
+
+	_, err = (&types.Config{}).Check("p", fset, []*ast.File{f}, nil)
+	return err
 }
 
 func noEmptyLines(b []byte) string {

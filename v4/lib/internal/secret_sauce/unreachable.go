@@ -6,6 +6,7 @@ package sauce
 
 import (
 	"reflect"
+	"strings"
 
 	"modernc.org/gc/v3"
 )
@@ -20,6 +21,10 @@ import (
 // The rules are those of vet's unreachable check: a labeled statement is
 // reachable when its label is the target of a goto, and a declaration in
 // unreachable code is kept, because later code can refer to what it declares.
+//
+// Removed code can also hold the last use of a local variable declared before
+// it, which Go refuses as well. For such a variable, "_ = x" is written before
+// the statement after which the code was unreachable.
 func UnreachableCodeElimination(filename string, buf []byte) (out []byte, err error) {
 	ast, err := gc.ParseFile(filename, buf)
 	if err != nil {
@@ -49,7 +54,10 @@ func UnreachableCodeElimination(filename string, buf []byte) (out []byte, err er
 	})
 	u := &unreachable{
 		dead:      map[gc.Node]bool{},
+		declOf:    map[varKey]gc.Node{},
+		decls:     map[*gc.Scope]map[string]gc.Node{},
 		names:     map[*gc.Scope]map[string]struct{}{},
+		pending:   map[gc.Node]*varSet{},
 		unlabeled: map[*gc.LabeledStmtNode]bool{},
 	}
 	for _, body := range bodies {
@@ -57,16 +65,33 @@ func UnreachableCodeElimination(filename string, buf []byte) (out []byte, err er
 			u.function(body)
 		}
 	}
+	u.keepUsed(ast.SourceFile)
 	return []byte(ast.SourceFile.Source(true)), nil
 }
 
+// varKey identifies a local variable.
+type varKey struct {
+	scope *gc.Scope
+	name  string
+}
+
+// varSet is a set of local variables in the order they were added.
+type varSet struct {
+	keys []varKey
+	set  map[varKey]bool
+}
+
 type unreachable struct {
+	anchors     []gc.Node                         // The keys of pending, in the order they were added.
 	breakTarget gc.Node                           // The statement an unlabeled break leaves.
-	dead        map[gc.Node]bool                  // Removed statements.
+	dead        map[gc.Node]bool                  // Removed nodes.
+	declOf      map[varKey]gc.Node                // Local variable: its declaration.
+	decls       map[*gc.Scope]map[string]gc.Node  // Cache for local.
 	gotos       map[string]int                    // Label: live gotos.
 	hasBreak    map[gc.Node]bool                  // Statement: a live break leaves it.
 	labels      map[string]gc.Node                // Label: the statement it labels.
 	names       map[*gc.Scope]map[string]struct{} // Cache for declScope.
+	pending     map[gc.Node]*varSet               // Statement: the local variables used in the code removed after it.
 	reachable   bool
 	refs        map[string]int               // Label: live goto, break and continue statements.
 	removed     bool                         // A pass removed something.
@@ -117,12 +142,27 @@ func (u *unreachable) removeLabel(n *gc.LabeledStmtNode, l *gc.StatementListNode
 	u.removed = true
 }
 
-func (u *unreachable) remove(n gc.Node) {
+// remove removes the unreachable statement n. anchor is the live statement
+// after which n cannot be reached. The local variables n uses are recorded for
+// anchor, see keepUsed.
+func (u *unreachable) remove(n, anchor gc.Node) {
 	walk(n, func(n gc.Node, mode int) {
 		switch mode {
 		case walkPre:
-			if _, ok := n.(*gc.BlockNode); ok {
-				u.dead[n] = true // Includes the bodies of function literals.
+			u.dead[n] = true // Includes the bodies of function literals.
+			if vs := u.pending[n]; vs != nil {
+				// n follows anchor and is now removed as well.
+				delete(u.pending, n)
+				for _, k := range vs.keys {
+					u.addPending(anchor, k)
+				}
+			}
+			switch x := n.(type) {
+			case *gc.OperandNameNode:
+				u.deadRef(anchor, x.Name.Src(), x.LexicalScope())
+			case *gc.OperandQualifiedNameNode:
+				// gc parses x.f as a qualified identifier.
+				u.deadRef(anchor, x.Name.PackageName.Src(), x.LexicalScope())
 			}
 		case walkTok:
 			if tok := n.(gc.Token); tok.IsValid() {
@@ -133,6 +173,144 @@ func (u *unreachable) remove(n gc.Node) {
 	})
 	u.dead[n] = true
 	u.removed = true
+}
+
+// deadRef records for anchor the reference to nm, seen from scope, if it names
+// a local variable.
+func (u *unreachable) deadRef(anchor gc.Node, nm string, scope *gc.Scope) {
+	if k, decl := u.local(nm, scope); decl != nil {
+		u.declOf[k] = decl
+		u.addPending(anchor, k)
+	}
+}
+
+func (u *unreachable) addPending(anchor gc.Node, k varKey) {
+	vs := u.pending[anchor]
+	if vs == nil {
+		vs = &varSet{set: map[varKey]bool{}}
+		u.pending[anchor] = vs
+		u.anchors = append(u.anchors, anchor)
+	}
+	if !vs.set[k] {
+		vs.set[k] = true
+		vs.keys = append(vs.keys, k)
+	}
+}
+
+// local returns the declaration of nm, seen from scope, if it is a variable
+// declared in a function body. Parameters are not, Go does not require their
+// use.
+func (u *unreachable) local(nm string, scope *gc.Scope) (k varKey, decl gc.Node) {
+	if nm == "_" {
+		return k, nil
+	}
+
+	sc := declScope(nm, scope, u.names)
+	if sc == nil || sc.Kind() != gc.OtherScope {
+		return k, nil
+	}
+
+	m := u.decls[sc]
+	if m == nil {
+		m = map[string]gc.Node{}
+		sc.Iterate(func(name string, n gc.Node) bool {
+			m[name] = n
+			return false
+		})
+		u.decls[sc] = m
+	}
+	switch n := m[nm].(type) {
+	case *gc.ShortVarDeclNode, *gc.VarSpecNode, *gc.VarSpec2Node:
+		return varKey{sc, nm}, n
+	}
+
+	return k, nil
+}
+
+// keepUsed writes "_ = x;" before an anchor, see remove, for every live local
+// variable x that the code removed after the anchor used, and that has no use
+// left. Go counts every reference to a variable as a use, except as an operand
+// of the left side of an "=" assignment.
+//
+// Such an x is in scope at the anchor. The anchor is in the same statement list
+// as the removed code that used x, it is not a declaration, and the
+// declaration of x is live, so it is not in the removed code either. The
+// declaration therefore precedes the anchor, in that list or in a block that
+// encloses it, and nothing between them can shadow x without also shadowing it
+// in the removed code.
+func (u *unreachable) keepUsed(file gc.Node) {
+	if len(u.pending) == 0 {
+		return
+	}
+
+	names := map[string]bool{}
+	for _, vs := range u.pending {
+		for _, k := range vs.keys {
+			names[k.name] = true
+		}
+	}
+	used := map[varKey]bool{}
+	assigned := map[*gc.OperandNameNode]bool{}
+	ref := func(nm string, scope *gc.Scope) {
+		if names[nm] {
+			if k, decl := u.local(nm, scope); decl != nil {
+				used[k] = true
+			}
+		}
+	}
+	walk(file, func(n gc.Node, mode int) {
+		if mode != walkPre || u.dead[n] {
+			return
+		}
+
+		switch x := n.(type) {
+		case *gc.AssignmentNode:
+			if x.Op.Src() == "=" {
+				for l := x.ExpressionList; l != nil; l = l.List {
+					if y, ok := l.Expression.(*gc.OperandNameNode); ok {
+						assigned[y] = true
+					}
+				}
+			}
+		case *gc.OperandNameNode:
+			if !assigned[x] {
+				ref(x.Name.Src(), x.LexicalScope())
+			}
+		case *gc.OperandQualifiedNameNode:
+			ref(x.Name.PackageName.Src(), x.LexicalScope())
+		}
+	})
+	for _, anchor := range u.anchors {
+		vs := u.pending[anchor]
+		if vs == nil {
+			continue
+		}
+
+		var b strings.Builder
+		for _, k := range vs.keys {
+			if used[k] || u.dead[u.declOf[k]] {
+				continue
+			}
+
+			used[k] = true // One use is enough.
+			b.WriteString("_ = ")
+			b.WriteString(k.name)
+			b.WriteString("; ")
+		}
+		if b.Len() != 0 {
+			tok := firstToken(anchor)
+			tok.SetSrc(b.String() + tok.Src())
+		}
+	}
+}
+
+func firstToken(n gc.Node) (r gc.Token) {
+	walk(n, func(n gc.Node, mode int) {
+		if mode == walkTok && !r.IsValid() {
+			r = n.(gc.Token)
+		}
+	})
+	return r
 }
 
 func isNil(n gc.Node) bool {
@@ -296,6 +474,7 @@ func (u *unreachable) setBreakTarget(n gc.Node) func() {
 // reaches. A run that holds a declaration is kept whole: later code can use
 // what it declares, and the run can hold the only use of it, which Go requires.
 func (u *unreachable) statementList(l *gc.StatementListNode) {
+	var anchor gc.Node // The last live statement.
 	for ; l != nil; l = l.List {
 		s := l.Statement
 		if isNil(s) || u.dead[s] {
@@ -306,6 +485,7 @@ func (u *unreachable) statementList(l *gc.StatementListNode) {
 			u.reachable = true
 		}
 		if u.reachable {
+			anchor = s
 			u.findDead(s)
 			continue
 		}
@@ -321,7 +501,8 @@ func (u *unreachable) statementList(l *gc.StatementListNode) {
 				break
 			}
 		}
-		if decl {
+		if decl || anchor == nil {
+			// A list starts reachable, so anchor is never nil here.
 			continue
 		}
 
@@ -334,9 +515,9 @@ func (u *unreachable) statementList(l *gc.StatementListNode) {
 					break // Nothing is left of it.
 				}
 
-				u.remove(x)
+				u.remove(x, anchor)
 			default:
-				u.remove(x)
+				u.remove(x, anchor)
 			}
 		}
 	}
